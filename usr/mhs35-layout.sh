@@ -25,6 +25,11 @@
 #   * the "BothScreens" virtual output sized to the real bounding
 #     box of the layout, with Pi Connect's wayvnc pointed at it
 #
+# Per-output orientations saved by Pi Panel Config
+# (~/.config/pi-panel/config.json) are honoured in place of the
+# defaults, so a rotation/flip the user chose in the GUI survives
+# logins and hotplug re-runs instead of being reverted here.
+#
 # Nothing here names a specific monitor, brand, resolution or
 # port. A missing or different main screen is a normal case, not
 # an error: whatever is plugged in gets laid out, and the panel
@@ -95,7 +100,47 @@ CTL="$XDG_RUNTIME_DIR/rpi-connect-wayvnc-ctl.sock"
 #   VIRT name curw curh posx posy  virtual output state
 #   VIRTNONE                       no virtual output yet
 plan() {
+  # Honour the orientations the user chose in Pi Panel Config
+  # (~/.config/pi-panel/config.json): a saved rotation/flip for an
+  # output replaces the built-in default (panel 90, externals
+  # normal) in the plan, so this script converges WITH the user's
+  # settings instead of reverting them at login and on hotplug.
+  TRANSFORMS_FILE="$WORK/transforms.txt"
+  : > "$TRANSFORMS_FILE"
+  if [ -f "$HOME/.config/pi-panel/config.json" ] \
+     && command -v python3 >/dev/null 2>&1; then
+    TRANSFORMS_FILE="$TRANSFORMS_FILE" python3 -c '
+import json, os
+try:
+    d = json.load(open(os.path.expanduser(
+        "~/.config/pi-panel/config.json"))).get("displays", {})
+except Exception:
+    d = {}
+rot = {0: "normal", 90: "90", 180: "180", 270: "270"}
+mir = {0: "flipped", 90: "flipped-90", 180: "flipped-180",
+       270: "flipped-270"}
+out = open(os.environ["TRANSFORMS_FILE"], "w")
+for name, s in d.items():
+    if not s.get("enabled", True):
+        continue
+    r = int(s.get("rotation", 0)) % 360
+    out.write("%s %s\n" % (name, (mir if s.get("mirror") else rot)
+                           .get(r, "normal")))
+out.close()
+' 2>/dev/null || : > "$TRANSFORMS_FILE"
+  fi
+  export TRANSFORMS_FILE
   wlr-randr 2>/dev/null | awk '
+    BEGIN {
+      tf = ENVIRON["TRANSFORMS_FILE"]
+      while ((getline line < tf) > 0) {
+        split(line, parts, " "); saved[parts[1]] = parts[2]
+      }
+    }
+    function swaps(t) {
+      return t == "90" || t == "270" || t == "flipped-90" \
+             || t == "flipped-270"
+    }
     function flush() {
       if (name == "") return
       if (prefW == 0) { prefW = bestW; prefH = bestH }
@@ -156,11 +201,15 @@ plan() {
       for (a = 1; a <= m; a++) {
         i = idx[a]
         if (o_pw[i] == 0) { printf "SKIP %s\n", o_name[i]; continue }
-        if (o_cls[i] == "panel") {
-          dtr = "90"; lw = o_ph[i]; lh = o_pw[i]
+        if (o_name[i] in saved) {
+          dtr = saved[o_name[i]]
+        } else if (o_cls[i] == "panel") {
+          dtr = "90"
         } else {
-          dtr = "normal"; lw = o_pw[i]; lh = o_ph[i]
+          dtr = "normal"
         }
+        if (swaps(dtr)) { lw = o_ph[i]; lh = o_pw[i] }
+        else            { lw = o_pw[i]; lh = o_ph[i] }
         if (taskbar == "" && o_cls[i] != "panel") taskbar = o_name[i]
         mode = o_pw[i] "x" o_ph[i]
         curmode = o_cw[i] "x" o_ch[i]
